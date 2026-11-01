@@ -4,6 +4,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -24,7 +25,7 @@ def probe_video(path):
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title('Remove Video Lyrics | Gerenciador de Trilhas')
+        self.title('Gerenciador de Trilhas')
         self.geometry('920x700')
         self.minsize(720, 560)
         self.configure(fg_color='#0b1220')
@@ -34,13 +35,14 @@ class App(ctk.CTk):
         self.vars = {}
         self.events = queue.Queue()
         self.running = False
+        self.started_at = None
         self._build()
         self.after(100, self._poll)
 
     def _build(self):
         header = ctk.CTkFrame(self, fg_color='transparent')
         header.pack(fill='x', padx=28, pady=(25, 14))
-        ctk.CTkLabel(header, text='REMOVE VIDEO LYRICS', font=ctk.CTkFont(size=26, weight='bold'),
+        ctk.CTkLabel(header, text='GERENCIADOR DE TRILHAS', font=ctk.CTkFont(size=26, weight='bold'),
                      text_color='#f8fafc').pack(anchor='w')
         ctk.CTkLabel(header, text='Remova áudios e legendas sem perder a qualidade do vídeo.',
                      font=ctk.CTkFont(size=13), text_color='#94a3b8').pack(anchor='w', pady=(5, 0))
@@ -72,6 +74,8 @@ class App(ctk.CTk):
                           hover_color='#334c6c', command=lambda k=kind, s=state: self._mark(k, s)).pack(side='left', padx=(0, 8))
         self.list_frame = ctk.CTkScrollableFrame(tracks_card, fg_color='#101a2b', corner_radius=10)
         self.list_frame.pack(fill='both', expand=True, padx=20, pady=(0, 20))
+        self.list_frame.bind_all('<Button-4>', self._scroll_linux)
+        self.list_frame.bind_all('<Button-5>', self._scroll_linux)
         self.empty_label = ctk.CTkLabel(self.list_frame, text='Selecione um arquivo para visualizar as trilhas.',
                                         text_color='#94a3b8')
         self.empty_label.pack(pady=35)
@@ -86,6 +90,10 @@ class App(ctk.CTk):
         self.save_btn = ctk.CTkButton(footer, text='Remover trilhas selecionadas e salvar', height=44,
                                       font=ctk.CTkFont(weight='bold'), command=self._save, state='disabled')
         self.save_btn.pack(fill='x')
+
+    def _scroll_linux(self, event):
+        if event.num in (4, 5):
+            self.list_frame._parent_canvas.yview_scroll(-3 if event.num == 4 else 3, 'units')
 
     def _choose(self):
         path = filedialog.askopenfilename(title='Selecionar vídeo', filetypes=VIDEO_TYPES)
@@ -173,14 +181,22 @@ class App(ctk.CTk):
         self.running = True
         self.open_btn.configure(state='disabled')
         self.save_btn.configure(state='disabled')
+        self.progress.stop()
+        self.progress.configure(mode='determinate')
         self.progress.set(0)
-        self.status.configure(text='Processando vídeo...')
+        self.started_at = time.monotonic()
+        if self.duration <= 0:
+            self.progress.configure(mode='indeterminate')
+            self.progress.start()
+            self.status.configure(text='Processando vídeo... duração indisponível')
+        else:
+            self.status.configure(text='Processando vídeo... 0%')
         duration = self.duration
         threading.Thread(target=self._process_worker, args=(self.video_path, out, indices, duration), daemon=True).start()
 
     def _process_worker(self, source, target, indices, duration):
         command = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1', '-nostats',
-                   '-n', '-i', source, '-map', '0']
+                   '-stats_period', '0.25', '-n', '-i', source, '-map', '0']
         for idx in indices:
             command += ['-map', f'-0:{idx}']
         command += ['-c', 'copy', target]
@@ -192,14 +208,22 @@ class App(ctk.CTk):
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        text=True, encoding='utf-8', errors='replace')
             for line in process.stdout:
-                if line.startswith('out_time=') and duration > 0:
-                    stamp = line.partition('=')[2].strip()
-                    try:
-                        hours, minutes, seconds = stamp.split(':')
-                        elapsed = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-                        self.events.put(('progress', min(elapsed / duration, 0.99)))
-                    except (ValueError, OverflowError):
-                        pass
+                key, sep, raw = line.strip().partition('=')
+                if not sep or duration <= 0:
+                    continue
+                try:
+                    if key in ('out_time_us', 'out_time_ms'):
+                        # O FFmpeg usa microssegundos também na chave histórica out_time_ms.
+                        elapsed = int(raw) / 1_000_000
+                    elif key == 'out_time':
+                        h, m, sec = raw.split(':')
+                        elapsed = int(h) * 3600 + int(m) * 60 + float(sec)
+                    else:
+                        continue
+                    if elapsed >= 0:
+                        self.events.put(('progress', min(elapsed / duration, 0.99), elapsed))
+                except (ValueError, OverflowError, ZeroDivisionError):
+                    continue
             stderr = process.stderr.read()
             code = process.wait()
             if code != 0:
@@ -223,9 +247,14 @@ class App(ctk.CTk):
                     messagebox.showerror('Erro ao analisar vídeo', event[1])
                 elif kind == 'progress':
                     self.progress.set(event[1])
-                    self.status.configure(text=f'Processando... {event[1]:.0%}')
+                    spent = time.monotonic() - self.started_at if self.started_at else 0
+                    remaining = spent * (1 - event[1]) / event[1] if event[1] > 0.02 else None
+                    eta = f' • restante ~{int(remaining)}s' if remaining is not None else ''
+                    self.status.configure(text=f'Processando... {event[1]:.0%}{eta}')
                 elif kind in ('done', 'error_process'):
                     self.running = False
+                    self.progress.stop()
+                    self.progress.configure(mode='determinate')
                     self.open_btn.configure(state='normal')
                     self._refresh()
                     if kind == 'done':
